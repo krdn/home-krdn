@@ -22,26 +22,41 @@ export interface ContainerStats {
 // Re-export types for external use
 export type { DockerContainer, ContainerInfo } from '@/types/docker';
 
-// DOCKER_HOST에서 unix:// 프리픽스 제거 (http.socketPath는 순수 경로만 지원)
-const rawDockerHost = process.env.DOCKER_HOST || '/var/run/docker.sock';
-const DOCKER_SOCKET = rawDockerHost.replace(/^unix:\/\//, '');
+// Docker API 연결 대상 파싱:
+// 호스트 /var/run/docker.sock 직접 마운트는 :ro여도 소켓 쓰기를 통한 호스트 권한 탈취가 가능하므로,
+// 최소 권한 HTTP 프록시(docker-socket-proxy, http:// 또는 tcp://)와 기존 unix:// 소켓을 모두 지원한다.
+export function buildDockerRequestOptions(
+  path: string,
+  method: 'GET' | 'POST' | 'DELETE' = 'GET',
+  dockerHost: string = process.env.DOCKER_HOST || '/var/run/docker.sock'
+): import('http').RequestOptions {
+  if (/^(https?|tcp):\/\//i.test(dockerHost)) {
+    const parsed = new URL(dockerHost.replace(/^tcp:\/\//i, 'http://'));
+    return {
+      hostname: parsed.hostname,
+      port: parsed.port ? Number(parsed.port) : 2375,
+      path,
+      method,
+    };
+  }
+  return {
+    socketPath: dockerHost.replace(/^unix:\/\//i, ''),
+    path,
+    method,
+  };
+}
 
 /**
- * Docker socket으로 HTTP 요청을 보냅니다.
+ * Docker API(HTTP 프록시 또는 Unix 소켓)로 HTTP 요청을 보냅니다.
  */
 async function dockerRequest<T>(
   path: string,
   method: 'GET' | 'POST' | 'DELETE' = 'GET'
 ): Promise<T> {
-  // Node.js에서 Unix socket으로 HTTP 요청
   const http = await import('http');
 
   return new Promise((resolve, reject) => {
-    const options = {
-      socketPath: DOCKER_SOCKET,
-      path,
-      method,
-    };
+    const options = buildDockerRequestOptions(path, method);
 
     const req = http.request(options, (res) => {
       let data = '';
@@ -49,6 +64,14 @@ async function dockerRequest<T>(
         data += chunk;
       });
       res.on('end', () => {
+        if (res.statusCode && res.statusCode >= 400) {
+          reject(new Error(`Docker API error ${res.statusCode}: ${data.trim()}`));
+          return;
+        }
+        if (!data.trim()) {
+          resolve(undefined as T);
+          return;
+        }
         try {
           resolve(JSON.parse(data) as T);
         } catch {
@@ -196,11 +219,10 @@ export async function getContainerLogs(
   const http = await import('http');
 
   return new Promise((resolve, reject) => {
-    const options = {
-      socketPath: DOCKER_SOCKET,
-      path: `/containers/${id}/logs?stdout=true&stderr=true&tail=${tail}`,
-      method: 'GET',
-    };
+    const options = buildDockerRequestOptions(
+      `/containers/${id}/logs?stdout=true&stderr=true&tail=${tail}`,
+      'GET'
+    );
 
     const req = http.request(options, (res) => {
       const chunks: Buffer[] = [];

@@ -14,6 +14,49 @@
 version: "3.8"
 
 services:
+  # 최소 권한 Docker Socket 프록시:
+  # 웹 컨테이너에 /var/run/docker.sock 직접 마운트 시 :ro여도 소켓 쓰기로 호스트 root 탈취가 가능하므로
+  # 컨테이너 조회·로그·start/stop/restart만 허용하고 생성(POST /containers/create)·exec·볼륨·이미지는 원천 차단한다.
+  docker-socket-proxy:
+    image: tecnativa/docker-socket-proxy:latest
+    container_name: home-krdn-docker-proxy
+    restart: unless-stopped
+    mem_limit: 64m
+    cpus: 0.25
+    read_only: true
+    tmpfs:
+      - /run
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      - CONTAINERS=1
+      - INFO=1
+      - VERSION=1
+      - POST=0
+      - ALLOW_START=1
+      - ALLOW_STOP=1
+      - ALLOW_RESTART=1
+      - IMAGES=0
+      - EXEC=0
+      - BUILD=0
+      - COMMIT=0
+      - VOLUMES=0
+      - NETWORKS=0
+      - SYSTEM=0
+      - AUTH=0
+      - SECRETS=0
+      - SERVICES=0
+      - SWARM=0
+      - TASKS=0
+      - NODES=0
+      - PLUGINS=0
+      - DISTRIBUTION=0
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - home-krdn-network
+
   home-krdn:
     build:
       context: .
@@ -25,19 +68,23 @@ services:
     restart: unless-stopped
     mem_limit: 256m
     cpus: 0.5
+    security_opt:
+      - no-new-privileges:true
     environment:
       - NODE_ENV=production
+      # env_file의 unix:///var/run/docker.sock보다 우선 적용되어 프록시만 경유하도록 강제
+      - DOCKER_HOST=http://docker-socket-proxy:2375
     env_file:
       - .env
       - .env.production
       - .env.production.local
     volumes:
-      # 데이터 영속화 (DB, 업로드 등)
+      # 데이터 영속화 (DB, 업로드 등) — 호스트 docker.sock 마운트 제거
       - ./data:/app/data
-      # Docker 소켓 (읽기 전용)
-      - /var/run/docker.sock:/var/run/docker.sock:ro
     networks:
       - home-krdn-network
+    depends_on:
+      - docker-socket-proxy
     healthcheck:
       test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:3005/"]
       interval: 30s
@@ -52,7 +99,8 @@ services:
     mem_limit: 64m
     cpus: 0.25
     ports:
-      - "8082:80"
+      # 호스트 Nginx(all.krdn.kr)가 127.0.0.1:8082로만 프록시하므로 루프백 제한
+      - "127.0.0.1:8082:80"
     volumes:
       - ./deployment/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
     networks:
@@ -60,6 +108,13 @@ services:
     depends_on:
       home-krdn:
         condition: service_healthy
+    healthcheck:
+      # nginx:alpine은 localhost(::1) 미리스닝 가능성을 피해 127.0.0.1 명시
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
 
 networks:
   home-krdn-network:

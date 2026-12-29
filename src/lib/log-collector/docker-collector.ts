@@ -16,9 +16,29 @@ import type { LogSource, LogLevel, LogEntryInput } from '@/types/log'
 // 상수 및 타입 정의
 // ============================================================
 
-/** Docker socket 경로 (환경변수 또는 기본값, unix:// 프리픽스 제거) */
+/**
+ * Docker API 연결 대상 파싱:
+ * docker-socket-proxy(http:// 또는 tcp://)와 기존 unix:// 소켓 모두 지원하여
+ * 웹 컨테이너의 호스트 docker.sock 직접 마운트를 제거할 수 있도록 한다.
+ */
 const rawDockerHost = process.env.DOCKER_HOST || '/var/run/docker.sock'
-const DOCKER_SOCKET = rawDockerHost.replace(/^unix:\/\//, '')
+
+function buildDockerLogRequestOptions(path: string): http.RequestOptions {
+  if (/^(https?|tcp):\/\//i.test(rawDockerHost)) {
+    const parsed = new URL(rawDockerHost.replace(/^tcp:\/\//i, 'http://'))
+    return {
+      hostname: parsed.hostname,
+      port: parsed.port ? Number(parsed.port) : 2375,
+      path,
+      method: 'GET',
+    }
+  }
+  return {
+    socketPath: rawDockerHost.replace(/^unix:\/\//i, ''),
+    path,
+    method: 'GET',
+  }
+}
 
 /**
  * 로그 수집기 인터페이스
@@ -277,11 +297,7 @@ export class DockerLogCollector implements LogCollector {
         `/containers/${this.containerId}/logs` +
         `?stdout=true&stderr=true&follow=true&timestamps=true&tail=${this.tailLines}`
 
-      const options: http.RequestOptions = {
-        socketPath: DOCKER_SOCKET,
-        path,
-        method: 'GET',
-      }
+      const options: http.RequestOptions = buildDockerLogRequestOptions(path)
 
       this.request = http.request(options, (res) => {
         // 응답 코드 확인
